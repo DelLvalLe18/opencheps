@@ -173,10 +173,33 @@ public class PieceClassifier {
             for (int f = 0; f < 8; f++) {
                 int cx = Math.round(board.left + (f + 0.5f) * board.square);
                 int cy = Math.round(board.top  + (r + 0.5f) * board.square);
-                samples[r * 8 + f] = SquareSampler.sample(bmp, cx, cy, rad);
+                SquareSampler.Sample raw = SquareSampler.sample(bmp, cx, cy, rad);
+                // Estimate the local square color outside the central piece crop.
+                int corner = Math.round(board.square * 0.42f);
+                float[] bg = new float[] {
+                    pixelLum(bmp, cx - corner, cy - corner),
+                    pixelLum(bmp, cx + corner, cy - corner),
+                    pixelLum(bmp, cx - corner, cy + corner),
+                    pixelLum(bmp, cx + corner, cy + corner)
+                };
+                java.util.Arrays.sort(bg);
+                float background = (bg[1] + bg[2]) * 0.5f;
+                float[] normalized = raw.feature.clone();
+                for (int i = 0; i < normalized.length; i++) normalized[i] -= background;
+                // Keep raw mean for initial board orientation, but compare local contrast.
+                samples[r * 8 + f] = new SquareSampler.Sample(normalized,
+                        raw.meanR, raw.meanG, raw.meanB, raw.meanLum, raw.edgeEnergy);
             }
         }
         return samples;
+    }
+
+    private static float pixelLum(Bitmap bmp, int x, int y) {
+        x = Math.max(0, Math.min(bmp.getWidth() - 1, x));
+        y = Math.max(0, Math.min(bmp.getHeight() - 1, y));
+        int p = bmp.getPixel(x, y);
+        return (0.299f * ((p >> 16) & 255) + 0.587f * ((p >> 8) & 255)
+                + 0.114f * (p & 255)) / 255f;
     }
 
     private char[] flipLabels(char[] src) {
@@ -190,17 +213,14 @@ public class PieceClassifier {
     private char classifyOne(SquareSampler.Sample s, int r, int f) {
         if (s.edgeEnergy < pieceColorThreshold) return '.';
 
-        float distWhite = Math.abs(s.meanLum - whitePieceLumAvg);
-        float distBlack = Math.abs(s.meanLum - blackPieceLumAvg);
-        boolean isWhitePiece = distWhite < distBlack;
-
+        // Compare against both colors on the same square parity. A highlighted
+        // background is not a reliable indication of the piece color.
         boolean light = ((r + f) & 1) == 0;
         float best = Float.MAX_VALUE;
-        char bestC = isWhitePiece ? 'P' : 'p';
+        char bestC = '.';
         for (int i = 0; i < templates.length; i++) {
             char tc = labels[i];
             if (tc == '.') continue;
-            if (Character.isUpperCase(tc) != isWhitePiece) continue;
             boolean tplLight = (((i / 8) + (i % 8)) & 1) == 0;
             if (tplLight != light) continue;
             float d = SquareSampler.lumDistance(s.feature, templates[i].feature);
