@@ -32,6 +32,7 @@ public class PieceClassifier {
     private float blackPieceLumAvg;
     private boolean trained;
     private Side bootstrapSide;
+    private final float[][] baseBackground = new float[2][3];
 
     public boolean isTrained() { return trained; }
     public Side bootstrapSide() { return bootstrapSide; }
@@ -88,6 +89,18 @@ public class PieceClassifier {
         Side side = botAvg > topAvg ? Side.WHITE : Side.BLACK;
 
         char[] map = side == Side.WHITE ? START_WHITE_POV : flipLabels(START_WHITE_POV);
+        // Learn the unhighlighted background of the two square colors.
+        for (int parity = 0; parity < 2; parity++) {
+            float[] sums = new float[3];
+            int count = 0;
+            for (int r = 2; r <= 5; r++) for (int f = 0; f < 8; f++) {
+                if (((r + f) & 1) != parity) continue;
+                float[] bg = backgroundRgb(bmp, board, r, f);
+                for (int j = 0; j < 3; j++) sums[j] += bg[j];
+                count++;
+            }
+            for (int j = 0; j < 3; j++) baseBackground[parity][j] = sums[j] / count;
+        }
         templates = samples;
         labels = map;
         bootstrapSide = side;
@@ -150,6 +163,70 @@ public class PieceClassifier {
             }
         }
         return grid;
+    }
+
+    public static final class Snapshot {
+        public final char[][] grid;
+        public final Side nextSide;
+        public Snapshot(char[][] grid, Side nextSide) {
+            this.grid = grid; this.nextSide = nextSide;
+        }
+    }
+
+    // Read every square from the current image, independent of cached labels.
+    public synchronized Snapshot readSnapshot(Bitmap bmp, BoardDetector.Board board) {
+        if (!trained) return null;
+        SquareSampler.Sample[] samples = sampleAll(bmp, board);
+        if (samples == null) return null;
+        char[][] grid = new char[8][8];
+        for (int r = 0; r < 8; r++) for (int f = 0; f < 8; f++)
+            grid[r][f] = classifyOne(samples[r * 8 + f], r, f);
+        return new Snapshot(grid, highlightedNextSide(bmp, board, grid));
+    }
+
+    // Only infer the turn if two yellow-highlighted squares form an
+    // unambiguous empty source and occupied destination. Otherwise abstain.
+    private Side highlightedNextSide(Bitmap bmp, BoardDetector.Board board, char[][] grid) {
+        int count = 0, empty = 0;
+        char destination = '.';
+        for (int r = 0; r < 8; r++) for (int f = 0; f < 8; f++) {
+            float[] bg = backgroundRgb(bmp, board, r, f);
+            float[] normal = baseBackground[(r + f) & 1];
+            float delta = 0;
+            for (int j = 0; j < 3; j++) {
+                float d = bg[j] - normal[j]; delta += d * d;
+            }
+            if (delta < 0.025f || bg[0] < 0.55f || bg[1] < 0.55f
+                    || Math.min(bg[0], bg[1]) - bg[2] < 0.13f
+                    || Math.abs(bg[0] - bg[1]) > 0.22f) continue;
+            count++;
+            char p = grid[r][f];
+            if (p == '.' || p == 0) empty++; else destination = p;
+        }
+        if (count != 2 || empty != 1 || destination == '.') return null;
+        return Character.isUpperCase(destination) ? Side.BLACK : Side.WHITE;
+    }
+
+    private static float[] backgroundRgb(Bitmap bmp, BoardDetector.Board board, int r, int f) {
+        int cx = Math.round(board.left + (f + 0.5f) * board.square);
+        int cy = Math.round(board.top + (r + 0.5f) * board.square);
+        int rad = Math.max(1, Math.round(board.square * 0.39f));
+        float[][] channels = new float[3][4];
+        int k = 0;
+        for (int dy : new int[]{-rad, rad}) for (int dx : new int[]{-rad, rad}) {
+            int x = Math.max(0, Math.min(bmp.getWidth() - 1, cx + dx));
+            int y = Math.max(0, Math.min(bmp.getHeight() - 1, cy + dy));
+            int p = bmp.getPixel(x, y);
+            channels[0][k] = ((p >> 16) & 255) / 255f;
+            channels[1][k] = ((p >> 8) & 255) / 255f;
+            channels[2][k++] = (p & 255) / 255f;
+        }
+        float[] out = new float[3];
+        for (int i = 0; i < 3; i++) {
+            java.util.Arrays.sort(channels[i]);
+            out[i] = (channels[i][1] + channels[i][2]) * 0.5f;
+        }
+        return out;
     }
 
     public synchronized void commitConfirmed(char[][] grid, Bitmap bmp, BoardDetector.Board board) {
