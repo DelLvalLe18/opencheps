@@ -82,6 +82,9 @@ public class ScreenCaptureService extends Service {
     private int candidateRepeats;
     private final List<char[][]> confirmationFrames = new ArrayList<>();
     private long confirmationStarted = 0;
+    private char[][] recoveryGrid;
+    private Side recoverySide;
+    private int recoveryRepeats;
     private Side observedStm = Side.WHITE;
     private String lastEngineFen = "";
     private String lastDisplayedArrowFen = "";
@@ -195,6 +198,9 @@ public class ScreenCaptureService extends Service {
         confirmationStarted = 0;
         candidateGrid = null;
         candidateRepeats = 0;
+        recoveryGrid = null;
+        recoverySide = null;
+        recoveryRepeats = 0;
     }
 
     private void resetGameState() {
@@ -295,6 +301,11 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
+            // An independent snapshot can recover when the historical tracker
+            // misses a move. Require repeated agreement on both board and turn.
+            PieceClassifier.Snapshot snapshot = classifier.readSnapshot(bmp, board);
+            if (trySnapshotRecovery(snapshot, board, bmp)) return;
+
             char[][] grid = classifier.classifyBoard(bmp, board);
             if (grid == null) return;
 
@@ -388,6 +399,56 @@ public class ScreenCaptureService extends Service {
             if (img != null) try { img.close(); } catch (Exception ignored) {}
             busy = false;
         }
+    }
+
+    private boolean trySnapshotRecovery(PieceClassifier.Snapshot snapshot,
+                                        BoardDetector.Board board, Bitmap bmp) {
+        if (snapshot == null || snapshot.nextSide == null || confirmedGrid == null) {
+            recoveryGrid = null;
+            recoverySide = null;
+            recoveryRepeats = 0;
+            return false;
+        }
+        char[][] fresh = snapshot.grid;
+        Side next = snapshot.nextSide;
+        FenBuilder.Validation validation = FenBuilder.validate(
+                classifier.bootstrapSide() == Side.BLACK ? FenBuilder.flip(fresh) : fresh);
+        if (!validation.ok || (gridsEqual(fresh, confirmedGrid) && next == observedStm)) {
+            recoveryGrid = null;
+            recoverySide = null;
+            recoveryRepeats = 0;
+            return false;
+        }
+        // Never change the turn on the basis of an unchanged position alone.
+        if (gridsEqual(fresh, confirmedGrid)) return false;
+
+        if (next != recoverySide || !gridsEqual(fresh, recoveryGrid)) {
+            recoveryGrid = fresh;
+            recoverySide = next;
+            recoveryRepeats = 1;
+        } else {
+            recoveryRepeats++;
+        }
+        if (recoveryRepeats < 3) return false;
+
+        // The position and last-move evidence agree across three scans.
+        // Do not invent missing castling or en-passant rights.
+        confirmedGrid = fresh;
+        observedStm = next;
+        classifier.commitConfirmed(confirmedGrid, bmp, board);
+        resetConfirmation();
+        lastEngineFen = "";
+        lastDisplayedArrowFen = "";
+        currentArrows.clear();
+        OverlayService.clearArrowsOnly();
+        panelEval("");
+        panelStatus("Position recovered");
+        if (observedStm == userSide) {
+            queryEngineAndRender(board, bmp);
+        } else {
+            panelStatus(observedStm + "'s turn — waiting");
+        }
+        return true;
     }
 
     private char[][] consensusGrid() {
