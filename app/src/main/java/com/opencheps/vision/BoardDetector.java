@@ -82,6 +82,17 @@ public class BoardDetector {
 
         Candidate refined = refine(ii, Wp, W, H, best);
 
+        // Edge-to-edge portrait chessboards need fractional square sizes.
+        if (W <= H) {
+            float fullCell = W / 8f;
+            for (int y = 0; y + W <= H; y++) {
+                double score = checkerScore(ii, Wp, 0, y, fullCell);
+                if (score > refined.score) {
+                    refined = new Candidate(0, y, W, Math.round(fullCell), score);
+                }
+            }
+        }
+
         long elapsed = (System.nanoTime() - t0) / 1_000_000;
         Log.d(TAG, "locate: " + W + "x" + H + " best=" + refined.score
                 + " bbox=(" + refined.x + "," + refined.y + ",s=" + refined.side + ")"
@@ -118,9 +129,9 @@ public class BoardDetector {
         return best;
     }
 
-    private static double checkerScore(long[] ii, int Wp, int x0, int y0, int cell) {
-        int samp = Math.max(2, cell / 5);
-        int inset = Math.max(2, cell / 6);
+    private static double checkerScore(long[] ii, int Wp, int x0, int y0, float cell) {
+        int samp = Math.max(2, (int) (cell / 5));
+        int inset = Math.max(2, (int) (cell / 6));
 
         double[] light = new double[32];
         double[] dark  = new double[32];
@@ -130,13 +141,15 @@ public class BoardDetector {
 
         for (int r = 0; r < 8; r++) {
             for (int f = 0; f < 8; f++) {
-                int cx = x0 + f * cell;
-                int cy = y0 + r * cell;
+                int cx = x0 + Math.round(f * cell);
+                int cy = y0 + Math.round(r * cell);
+                int right = x0 + Math.round((f + 1) * cell);
+                int bottom = y0 + Math.round((r + 1) * cell);
 
                 corners[0] = boxMean(ii, Wp, cx + inset,                cy + inset,                samp);
-                corners[1] = boxMean(ii, Wp, cx + cell - inset - samp,  cy + inset,                samp);
-                corners[2] = boxMean(ii, Wp, cx + inset,                cy + cell - inset - samp,  samp);
-                corners[3] = boxMean(ii, Wp, cx + cell - inset - samp,  cy + cell - inset - samp,  samp);
+                corners[1] = boxMean(ii, Wp, right - inset - samp,  cy + inset,                samp);
+                corners[2] = boxMean(ii, Wp, cx + inset,                bottom - inset - samp,  samp);
+                corners[3] = boxMean(ii, Wp, right - inset - samp,  bottom - inset - samp,  samp);
 
                 sort4(corners);
                 double median = (corners[1] + corners[2]) * 0.5;
