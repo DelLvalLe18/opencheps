@@ -88,6 +88,16 @@ public class ScreenCaptureService extends Service {
     private volatile BoardDetector.Board calibratedBoard;
     private long pendingSinceMs = 0;
     private long lastBoundsRefreshMs = 0;
+    private long diagnosticFrames = 0;
+    private long diagnosticLastFrameMs = 0;
+    private long diagnosticFrameGapMs = 0;
+    private long diagnosticDetectMs = 0;
+    private long diagnosticClassifyMs = 0;
+    private long diagnosticLastReportMs = 0;
+    private int diagnosticChangedSquares = 0;
+    private int diagnosticCandidateChanges = 0;
+    private String diagnosticStatus = "";
+    private String diagnosticShown = "";
     private List<ArrowOverlayView.Arrow> currentArrows = new ArrayList<>();
 
     @Nullable @Override public IBinder onBind(Intent i) { return null; }
@@ -209,6 +219,7 @@ public class ScreenCaptureService extends Service {
         @Override public void run() {
             try { if (!paused) sampleOnce(); else drainReader(); }
             catch (Throwable t) { Log.e(TAG, "sample error", t); }
+            if (!paused) reportDiagnostics();
             if (worker != null) worker.postDelayed(this, SAMPLE_PERIOD_MS);
         }
     };
@@ -230,6 +241,10 @@ public class ScreenCaptureService extends Service {
         try { img = reader.acquireLatestImage(); }
         catch (Exception e) { return; }
         if (img == null) return;
+        long received = android.os.SystemClock.elapsedRealtime();
+        diagnosticFrameGapMs = diagnosticLastFrameMs == 0 ? 0 : received - diagnosticLastFrameMs;
+        diagnosticLastFrameMs = received;
+        diagnosticFrames++;
         busy = true;
         Bitmap bmp = null;
         try {
@@ -237,7 +252,9 @@ public class ScreenCaptureService extends Service {
             img.close();
             img = null;
 
+            long detectStart = android.os.SystemClock.elapsedRealtime();
             BoardDetector.Board board = BoardDetector.locate(bmp);
+            diagnosticDetectMs = android.os.SystemClock.elapsedRealtime() - detectStart;
 
             if (board == null) {
                 lostBoardCount++;
@@ -320,10 +337,17 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
+            long classifyStart = android.os.SystemClock.elapsedRealtime();
             char[][] grid = classifier.classifyBoard(bmp, board);
+            diagnosticClassifyMs = android.os.SystemClock.elapsedRealtime() - classifyStart;
             if (grid == null) return;
 
             grid = repairWithMoveLogic(confirmedGrid, grid);
+            diagnosticChangedSquares = 0;
+            if (confirmedGrid != null) {
+                for (int r = 0; r < 8; r++) for (int f = 0; f < 8; f++)
+                    if (grid[r][f] != confirmedGrid[r][f]) diagnosticChangedSquares++;
+            }
 
             if (gridsEqual(grid, confirmedGrid)) {
                 pendingSinceMs = 0;
@@ -347,6 +371,7 @@ public class ScreenCaptureService extends Service {
             panelEval("");
             if (pendingSinceMs == 0) pendingSinceMs = android.os.SystemClock.elapsedRealtime();
             if (!gridsEqual(grid, candidateGrid)) {
+                diagnosticCandidateChanges++;
                 candidateGrid = grid;
                 candidateRepeats = 1;
                 panelStatus("Saw change…");
@@ -581,8 +606,37 @@ public class ScreenCaptureService extends Service {
     }
 
     private void panelStatus(String s) {
+        diagnosticStatus = s;
+        showDiagnosticStatus(s);
+    }
+
+    private void showDiagnosticStatus(String s) {
+        if (s.equals(diagnosticShown)) return;
         FloatingPanel p = OverlayService.panel();
-        if (p != null) p.setStatus(s);
+        if (p != null) {
+            p.setStatus(s);
+            diagnosticShown = s;
+        }
+    }
+
+    private void reportDiagnostics() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - diagnosticLastReportMs < 2000) return;
+        diagnosticLastReportMs = now;
+        long age = diagnosticLastFrameMs == 0 ? -1 : now - diagnosticLastFrameMs;
+        String detail = "F:" + diagnosticFrames + " age:" + age + "ms"
+                + " gap:" + diagnosticFrameGapMs + "ms"
+                + " detect:" + diagnosticDetectMs + "ms"
+                + " classify:" + diagnosticClassifyMs + "ms"
+                + " diff:" + diagnosticChangedSquares
+                + " flips:" + diagnosticCandidateChanges
+                + " votes:" + candidateRepeats;
+        Log.i(TAG, "DIAG " + diagnosticStatus + " " + detail);
+        // Update the panel sparingly; these updates themselves may cause
+        // Android to compose another frame. Log the age before updating.
+        if (pendingSinceMs != 0 || age >= 1000) {
+            showDiagnosticStatus(diagnosticStatus + "\n" + detail);
+        }
     }
 
     private void panelEval(String s) {
