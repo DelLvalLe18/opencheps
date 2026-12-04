@@ -80,6 +80,8 @@ public class ScreenCaptureService extends Service {
     private char[][] confirmedGrid;
     private char[][] candidateGrid;
     private int candidateRepeats;
+    private final List<char[][]> confirmationFrames = new ArrayList<>();
+    private long confirmationStarted = 0;
     private Side observedStm = Side.WHITE;
     private String lastEngineFen = "";
     private String lastDisplayedArrowFen = "";
@@ -156,9 +158,7 @@ public class ScreenCaptureService extends Service {
                         } else {
                             lastEngineFen = "";
                             lastDisplayedArrowFen = "";
-                            candidateGrid = null;
-                            candidateRepeats = 0;
-                            if (worker != null) worker.post(() -> drainReader());
+                            if (worker != null) worker.post(() -> { resetConfirmation(); drainReader(); });
                             panelStatus("Resumed");
                         }
                     }
@@ -190,11 +190,17 @@ public class ScreenCaptureService extends Service {
         }, 400);
     }
 
+    private void resetConfirmation() {
+        confirmationFrames.clear();
+        confirmationStarted = 0;
+        candidateGrid = null;
+        candidateRepeats = 0;
+    }
+
     private void resetGameState() {
         calibratedBoard = null;
         confirmedGrid = null;
-        candidateGrid = null;
-        candidateRepeats = 0;
+        resetConfirmation();
         lastEngineFen = "";
         lastDisplayedArrowFen = "";
         observedStm = Side.WHITE;
@@ -279,8 +285,7 @@ public class ScreenCaptureService extends Service {
                 calibratedBoard = board;
                 confirmedGrid = startingGridFor(userSide);
                 observedStm = Side.WHITE;
-                candidateGrid = null;
-                candidateRepeats = 0;
+                resetConfirmation();
                 panelStatus("Calibrated · you play " + userSide);
                 if (observedStm == userSide) {
                     queryEngineAndRender(board, bmp);
@@ -296,8 +301,7 @@ public class ScreenCaptureService extends Service {
             grid = repairWithMoveLogic(confirmedGrid, grid);
 
             if (gridsEqual(grid, confirmedGrid)) {
-                candidateGrid = null;
-                candidateRepeats = 0;
+                resetConfirmation();
                 // Keep the confirmed reference free from overlay-only changes.
 
                 if (observedStm == userSide && !lastEngineFen.equals(fenOf(confirmedGrid))) {
@@ -314,16 +318,23 @@ public class ScreenCaptureService extends Service {
 
             OverlayService.clearArrowsOnly();
             panelEval("");
-            if (!gridsEqual(grid, candidateGrid)) {
-                candidateGrid = grid;
-                candidateRepeats = 1;
-                panelStatus("Saw change…");
-                return;
+            // A bounded rolling window tolerates an occasional bad scan
+            // without treating an unconfirmed position as the real board.
+            if (confirmationStarted == 0) {
+                confirmationStarted = android.os.SystemClock.elapsedRealtime();
             }
-            candidateRepeats++;
-
-            if (candidateRepeats < 2) {
-                panelStatus("Saw change… confirming");
+            confirmationFrames.add(grid);
+            if (confirmationFrames.size() > 5) confirmationFrames.remove(0);
+            int votes = 0;
+            for (char[][] frame : confirmationFrames) {
+                if (gridsEqual(frame, grid)) votes++;
+            }
+            candidateGrid = grid;
+            candidateRepeats = votes;
+            long age = android.os.SystemClock.elapsedRealtime() - confirmationStarted;
+            if (votes < 3) {
+                panelStatus(age > 5000 ? "Recognition unstable · pause or recalibrate"
+                        : "Confirming position (" + votes + "/3)");
                 return;
             }
 
@@ -331,23 +342,9 @@ public class ScreenCaptureService extends Service {
             Log.i(TAG, "Move attempt: kind=" + m.kind + " mover=" + m.mover
                     + " changes=" + m.changeCount);
 
-            if (m.kind == MoveAnalyzer.Kind.UNKNOWN || m.mover == null) {
-                if (candidateRepeats >= 5) {
-                    char[][] forced = forceValidGrid(grid);
-                    if (forced != null) {
-                        confirmedGrid = forced;
-                        classifier.commitConfirmed(confirmedGrid, bmp, board);
-                        observedStm = userSide;
-                        candidateGrid = null;
-                        candidateRepeats = 0;
-                        panelStatus("Forced re-sync");
-                        if (observedStm == userSide) queryEngineAndRender(board, bmp);
-                    } else {
-                        panelStatus("Position unclear · " + m.changeCount + " changed");
-                    }
-                } else {
-                    panelStatus("Unclear change · " + m.changeCount + " sq");
-                }
+            if (m.kind == MoveAnalyzer.Kind.UNKNOWN || m.mover == null
+                    || m.mover != observedStm) {
+                panelStatus("Position unconfirmed · " + m.changeCount + " changed");
                 return;
             }
 
@@ -361,8 +358,7 @@ public class ScreenCaptureService extends Service {
             confirmedGrid = grid;
             classifier.commitConfirmed(confirmedGrid, bmp, board);
             observedStm = m.mover == Side.WHITE ? Side.BLACK : Side.WHITE;
-            candidateGrid = null;
-            candidateRepeats = 0;
+            resetConfirmation();
 
             panelStatus(m.mover + " played " + m.kind);
 
@@ -382,12 +378,6 @@ public class ScreenCaptureService extends Service {
             if (img != null) try { img.close(); } catch (Exception ignored) {}
             busy = false;
         }
-    }
-
-    private char[][] forceValidGrid(char[][] grid) {
-        FenBuilder.Validation v = FenBuilder.validate(
-                classifier.bootstrapSide() == Side.BLACK ? FenBuilder.flip(grid) : grid);
-        return v.ok ? grid : null;
     }
 
     private void queryEngineAndRender(BoardDetector.Board board, Bitmap currentBitmap) {
