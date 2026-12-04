@@ -213,20 +213,39 @@ public class PieceClassifier {
     private char classifyOne(SquareSampler.Sample s, int r, int f) {
         if (s.edgeEnergy < pieceColorThreshold) return '.';
 
-        // Compare against both colors on the same square parity. A highlighted
-        // background is not a reliable indication of the piece color.
-        boolean light = ((r + f) & 1) == 0;
+        // A king or queen has only one starting-square template. It must
+        // remain recognizable on both square colors and highlighted squares.
         float best = Float.MAX_VALUE;
         char bestC = '.';
         for (int i = 0; i < templates.length; i++) {
             char tc = labels[i];
             if (tc == '.') continue;
-            boolean tplLight = (((i / 8) + (i % 8)) & 1) == 0;
-            if (tplLight != light) continue;
-            float d = SquareSampler.lumDistance(s.feature, templates[i].feature);
+            float d = shapeDistance(s.feature, templates[i].feature);
             if (d < best) { best = d; bestC = tc; }
         }
         return bestC;
+    }
+
+    private static float shapeDistance(float[] a, float[] b) {
+        int n = Math.min(a.length, b.length);
+        if (n == 0) return Float.MAX_VALUE;
+        float ma = 0, mb = 0;
+        for (int i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+        ma /= n; mb /= n;
+        float va = 0, vb = 0;
+        for (int i = 0; i < n; i++) {
+            float da = a[i] - ma, db = b[i] - mb;
+            va += da * da; vb += db * db;
+        }
+        float sa = (float) Math.sqrt(va / n) + 0.03f;
+        float sb = (float) Math.sqrt(vb / n) + 0.03f;
+        float error = 0;
+        for (int i = 0; i < n; i++) {
+            float d = (a[i] - ma) / sa - (b[i] - mb) / sb;
+            error += d * d;
+        }
+        float contrast = ma - mb;
+        return error / n + 0.5f * contrast * contrast;
     }
 
     public synchronized void reset() {
