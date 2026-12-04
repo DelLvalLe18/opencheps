@@ -82,6 +82,11 @@ public class ArrowOverlayView extends View {
     }
 
     @Override protected void onDraw(Canvas c) {
+        // The detector supplies absolute screen coordinates; Canvas uses view-local coordinates.
+        int[] screenOrigin = new int[2];
+        getLocationOnScreen(screenOrigin);
+        int saved = c.save();
+        c.translate(-screenOrigin[0], -screenOrigin[1]);
         if (boardBounds != null) {
             frame.setColor(boardFrameColor);
             c.drawRect(boardBounds, frame);
@@ -117,5 +122,6 @@ public class ArrowOverlayView extends View {
                 c.drawText(a.label, tx - (w - 18f) / 2f, ty + 8f, label);
             }
         }
+        c.restoreToCount(saved);
     }
 }
