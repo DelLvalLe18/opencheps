@@ -100,10 +100,52 @@ public class BoardDetector {
 
         if (refined.score < ACCEPT_THRESHOLD) return null;
 
-        int left = Math.round(refined.x / scale);
-        int top  = Math.round(refined.y / scale);
-        int side = Math.round(refined.side / scale);
+        int left = Math.round(refined.x * (float) W0 / W);
+        int top = Math.round(refined.y * (float) H0 / H);
+        int side = Math.round(refined.side * (float) W0 / W);
+        if (refined.x == 0 && refined.side == W && H0 >= W0) {
+            // Refit the full-width board at capture resolution. The checker
+            // score is intentionally tolerant of offsets, unlike its boundaries.
+            side = W0;
+            top = snapFullWidthTop(src, top, side);
+        }
         return new Board(left, top, side, refined.score);
+    }
+
+    private static int snapFullWidthTop(Bitmap src, int approximate, int side) {
+        int w = src.getWidth(), h = src.getHeight();
+        int radius = Math.max(3, side / 32);
+        int lo = Math.max(2, approximate - radius);
+        int hi = Math.min(h - side - 2, approximate + radius);
+        if (lo > hi) return Math.max(0, Math.min(h - side, approximate));
+        int[] pixels = new int[w * h];
+        src.getPixels(pixels, 0, w, 0, 0, w, h);
+        float[] edges = new float[h];
+        for (int y = 2; y < h - 1; y++) {
+            float sum = 0;
+            for (int x = 2; x < w - 2; x += 3) {
+                int a = pixels[(y - 1) * w + x], b = pixels[y * w + x];
+                int aa = pixels[(y - 2) * w + x], bb = pixels[(y + 1) * w + x];
+                sum += Math.abs(lum(a) - lum(b)) + 0.5f * Math.abs(lum(aa) - lum(bb));
+            }
+            edges[y] = sum;
+        }
+        float best = -1;
+        int top = approximate;
+        for (int y = lo; y <= hi; y++) {
+            float score = edges[y] + edges[y + side];
+            for (int row = 1; row < 8; row++) {
+                int k = y + Math.round(row * side / 8f);
+                score += 0.5f * edges[k];
+            }
+            if (score > best) { best = score; top = y; }
+        }
+        return top;
+    }
+
+    private static int lum(int p) {
+        return (299 * ((p >> 16) & 255) + 587 * ((p >> 8) & 255)
+                + 114 * (p & 255)) / 1000;
     }
 
     private static Candidate refine(long[] ii, int Wp, int W, int H, Candidate c) {
