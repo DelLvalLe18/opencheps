@@ -56,7 +56,7 @@ public class ScreenCaptureService extends Service {
 
     private static final int[]   ARROW_COLORS = { 0xFF00C853, 0xFFFFB300, 0xFF29B6F6 };
     private static final float[] ARROW_WIDTHS = { 18f, 13f, 10f };
-    private static final long    SAMPLE_PERIOD_MS = 250;
+    private static final long    SAMPLE_PERIOD_MS = 120;
     private static final int     LOST_BOARD_THRESHOLD = 8;
 
     private MediaProjection projection;
@@ -80,8 +80,6 @@ public class ScreenCaptureService extends Service {
     private char[][] confirmedGrid;
     private char[][] candidateGrid;
     private int candidateRepeats;
-    private final List<char[][]> confirmationFrames = new ArrayList<>();
-    private long confirmationStarted = 0;
     private char[][] recoveryGrid;
     private Side recoverySide;
     private int recoveryRepeats;
@@ -194,8 +192,6 @@ public class ScreenCaptureService extends Service {
     }
 
     private void resetConfirmation() {
-        confirmationFrames.clear();
-        confirmationStarted = 0;
         candidateGrid = null;
         candidateRepeats = 0;
         recoveryGrid = null;
@@ -301,37 +297,33 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
-            // An independent snapshot can recover when the historical tracker
-            // misses a move. Require repeated agreement on both board and turn.
+            // Prefer the newest complete snapshot; do not wait for a rolling
+            // 64-square vote when an intermediate bot position may disappear.
             PieceClassifier.Snapshot snapshot = classifier.readSnapshot(bmp, board);
             if (trySnapshotRecovery(snapshot, board, bmp)) return;
 
-            char[][] grid = classifier.classifyBoard(bmp, board);
-            if (grid == null) return;
-
-            // Aggregate each square separately, rather than requiring an
-            // identical classification of all 64 squares in the same frame.
-            confirmationFrames.add(grid);
-            if (confirmationFrames.size() > 5) confirmationFrames.remove(0);
-            char[][] stable = consensusGrid();
-            if (stable == null) {
-                if (!gridsEqual(grid, confirmedGrid)) {
+            // Use the cached classifier only when direct turn evidence is
+            // unavailable, or its full-board classification is not valid.
+            char[][] grid;
+            if (snapshot != null && snapshot.nextSide != null
+                    && FenBuilder.validate(classifier.bootstrapSide() == Side.BLACK
+                            ? FenBuilder.flip(snapshot.grid) : snapshot.grid).ok) {
+                if (!gridsEqual(snapshot.grid, confirmedGrid) || snapshot.nextSide != observedStm) {
                     OverlayService.clearArrowsOnly();
                     panelEval("");
-                    if (confirmationStarted == 0)
-                        confirmationStarted = android.os.SystemClock.elapsedRealtime();
+                    panelStatus("Reading latest position");
+                    return;
                 }
-                if (confirmationStarted != 0) {
-                    long age = android.os.SystemClock.elapsedRealtime() - confirmationStarted;
-                    panelStatus(age > 5000 ? "Recognition uncertain · pause or recalibrate"
-                            : "Checking individual squares");
-                }
-                return;
+                grid = snapshot.grid;
+            } else {
+                grid = classifier.classifyBoard(bmp, board);
+                if (grid == null) return;
             }
-            grid = repairWithMoveLogic(confirmedGrid, stable);
+            grid = repairWithMoveLogic(confirmedGrid, grid);
 
             if (gridsEqual(grid, confirmedGrid)) {
-                confirmationStarted = 0;
+                candidateGrid = null;
+                candidateRepeats = 0;
                 if (observedStm == userSide && !lastEngineFen.equals(fenOf(confirmedGrid))) {
                     queryEngineAndRender(board, bmp);
                 } else if (observedStm == userSide) {
@@ -346,18 +338,13 @@ public class ScreenCaptureService extends Service {
 
             OverlayService.clearArrowsOnly();
             panelEval("");
-            // Require the latest frame to agree on the changed squares;
-            // otherwise a rolling vote could confirm a position already gone.
-            char[][] latest = confirmationFrames.get(confirmationFrames.size() - 1);
-            for (int r = 0; r < 8; r++) {
-                for (int f = 0; f < 8; f++) {
-                    if (stable[r][f] != confirmedGrid[r][f]
-                            && latest[r][f] != stable[r][f]) {
-                        panelStatus("Waiting for stable changed squares");
-                        return;
-                    }
-                }
+            if (!gridsEqual(grid, candidateGrid)) {
+                candidateGrid = grid;
+                candidateRepeats = 1;
+                panelStatus("Reading latest position");
+                return;
             }
+            if (++candidateRepeats < 2) return;
 
             MoveAnalyzer.Result m = MoveAnalyzer.analyze(confirmedGrid, grid);
             Log.i(TAG, "Move attempt: kind=" + m.kind + " mover=" + m.mover
@@ -419,8 +406,8 @@ public class ScreenCaptureService extends Service {
             recoveryRepeats = 0;
             return false;
         }
-        // Never change the turn on the basis of an unchanged position alone.
-        if (gridsEqual(fresh, confirmedGrid)) return false;
+        // A repeated snapshot with fresh turn evidence can correct a stale
+        // turn flag even if the earlier tracker already stored these pieces.
 
         if (next != recoverySide || !gridsEqual(fresh, recoveryGrid)) {
             recoveryGrid = fresh;
@@ -429,9 +416,9 @@ public class ScreenCaptureService extends Service {
         } else {
             recoveryRepeats++;
         }
-        if (recoveryRepeats < 3) return false;
+        if (recoveryRepeats < 2) return false;
 
-        // The position and last-move evidence agree across three scans.
+        // The position and last-move evidence agree across two scans.
         // Do not invent missing castling or en-passant rights.
         confirmedGrid = fresh;
         observedStm = next;
@@ -449,29 +436,6 @@ public class ScreenCaptureService extends Service {
             panelStatus(observedStm + "'s turn — waiting");
         }
         return true;
-    }
-
-    private char[][] consensusGrid() {
-        if (confirmationFrames.size() < 3) return null;
-        final String pieces = ".PNBRQKpnbrqk";
-        char[][] result = new char[8][8];
-        int quorum = Math.max(3, confirmationFrames.size() / 2 + 1);
-        for (int r = 0; r < 8; r++) {
-            for (int f = 0; f < 8; f++) {
-                int[] counts = new int[pieces.length()];
-                for (char[][] frame : confirmationFrames) {
-                    int i = pieces.indexOf(frame[r][f] == 0 ? '.' : frame[r][f]);
-                    if (i >= 0) counts[i]++;
-                }
-                int best = 0;
-                for (int i = 1; i < counts.length; i++) {
-                    if (counts[i] > counts[best]) best = i;
-                }
-                if (counts[best] < quorum) return null;
-                result[r][f] = pieces.charAt(best);
-            }
-        }
-        return result;
     }
 
     private void queryEngineAndRender(BoardDetector.Board board, Bitmap currentBitmap) {
