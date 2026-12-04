@@ -82,6 +82,9 @@ public class ScreenCaptureService extends Service {
     private int candidateRepeats;
     private Side observedStm = Side.WHITE;
     private String lastEngineFen = "";
+    private String lastAttemptFen = "";
+    private long lastAttemptMs = 0;
+    private String lastAttemptStatus = "";
     private String lastDisplayedArrowFen = "";
     private int lostBoardCount = 0;
     private BoardDetector.Board lastKnownBoard;
@@ -204,6 +207,9 @@ public class ScreenCaptureService extends Service {
 
     private void resetGameState() {
         calibratedBoard = null;
+        lastAttemptFen = "";
+        lastAttemptStatus = "";
+        lastAttemptMs = 0;
         pendingSinceMs = 0;
         lastBoundsRefreshMs = 0;
         confirmedGrid = null;
@@ -355,11 +361,8 @@ public class ScreenCaptureService extends Service {
                 candidateRepeats = 0;
                 // Keep the confirmed reference free from overlay-only changes.
 
-                if (observedStm == userSide && !lastEngineFen.equals(fenOf(confirmedGrid))) {
+                if (observedStm == userSide) {
                     queryEngineAndRender(board, bmp);
-                } else if (observedStm == userSide) {
-                    repushCurrentArrows(board);
-                    panelStatus("Your move (ready)");
                 } else {
                     OverlayService.clearArrowsOnly();
                     panelStatus(observedStm + "'s turn — waiting");
@@ -430,6 +433,7 @@ public class ScreenCaptureService extends Service {
             } else {
                 OverlayService.clearArrowsOnly();
                 currentArrows.clear();
+                lastEngineFen = "";
                 lastDisplayedArrowFen = "";
                 panelStatus(observedStm + "'s turn — waiting");
                 panelEval("");
@@ -460,11 +464,26 @@ public class ScreenCaptureService extends Service {
         }
         String fen = FenBuilder.build(confirmedGrid, classifier.bootstrapSide(), userSide);
         if (fen == null) { panelStatus("FEN build failed"); return; }
-        if (fen.equals(lastEngineFen)) {
+        if (fen.equals(lastEngineFen) && fen.equals(lastDisplayedArrowFen)
+                && currentArrows != null && !currentArrows.isEmpty()) {
             repushCurrentArrows(board);
+            panelStatus("Your move (ready)");
             return;
         }
-        lastEngineFen = fen;
+
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (fen.equals(lastAttemptFen) && now - lastAttemptMs < 1500
+                && !lastAttemptStatus.isEmpty()) {
+            panelStatus(lastAttemptStatus);
+            return;
+        }
+        lastAttemptFen = fen;
+        lastAttemptMs = now;
+        lastAttemptStatus = "";
+        lastEngineFen = "";
+        lastDisplayedArrowFen = "";
+        currentArrows.clear();
+        OverlayService.clearArrowsOnly();
 
         int think = Prefs.thinkMs(getApplicationContext());
         int multiPv = Math.max(1, Math.min(3, Prefs.multiPv(getApplicationContext())));
@@ -473,8 +492,20 @@ public class ScreenCaptureService extends Service {
             long t0 = System.currentTimeMillis();
             List<StockfishEngine.Pv> pvs = engine.topMoves(fen, think, multiPv);
             long dt = System.currentTimeMillis() - t0;
-            if (pvs.isEmpty()) { panelStatus("No legal move"); return; }
+            if (pvs.isEmpty()) {
+                lastAttemptStatus = "No move returned · retry";
+                lastAttemptMs = android.os.SystemClock.elapsedRealtime();
+                panelStatus(lastAttemptStatus);
+                return;
+            }
             currentArrows = buildArrows(pvs, board);
+            if (currentArrows.isEmpty()) {
+                lastAttemptStatus = "No valid arrow · retry";
+                lastAttemptMs = android.os.SystemClock.elapsedRealtime();
+                panelStatus(lastAttemptStatus);
+                return;
+            }
+            lastEngineFen = fen;
             lastDisplayedArrowFen = fen;
             OverlayService.pushArrows(currentArrows, boardBoundsOnScreen(board));
             StockfishEngine.Pv best = pvs.get(0);
@@ -485,7 +516,13 @@ public class ScreenCaptureService extends Service {
             panelStatus("Your move (" + dt + " ms)");
         } catch (Exception e) {
             Log.w(TAG, "engine query failed", e);
-            panelStatus("Engine query failed");
+            lastEngineFen = "";
+            lastDisplayedArrowFen = "";
+            currentArrows.clear();
+            OverlayService.clearArrowsOnly();
+            lastAttemptStatus = "Engine query failed · retry";
+            lastAttemptMs = android.os.SystemClock.elapsedRealtime();
+            panelStatus(lastAttemptStatus);
         }
     }
 
@@ -510,7 +547,7 @@ public class ScreenCaptureService extends Service {
         float oy = board.top  * capToScreenY;
         for (int i = 0; i < pvs.size(); i++) {
             String uci = pvs.get(i).uci;
-            if (uci == null || uci.length() < 4) continue;
+            if (uci == null || !uci.matches("[a-h][1-8][a-h][1-8][qrbn]?")) continue;
             int fx = uci.charAt(0) - 'a', fy = 8 - (uci.charAt(1) - '0');
             int tx = uci.charAt(2) - 'a', ty = 8 - (uci.charAt(3) - '0');
             if (persp == Side.BLACK) {
@@ -634,7 +671,8 @@ public class ScreenCaptureService extends Service {
         Log.i(TAG, "DIAG " + diagnosticStatus + " " + detail);
         // Update the panel sparingly; these updates themselves may cause
         // Android to compose another frame. Log the age before updating.
-        if (pendingSinceMs != 0 || age >= 1000) {
+        if (pendingSinceMs != 0 || age >= 1000
+                || diagnosticStatus.contains("turn — waiting")) {
             showDiagnosticStatus(diagnosticStatus + "\n" + detail);
         }
     }
