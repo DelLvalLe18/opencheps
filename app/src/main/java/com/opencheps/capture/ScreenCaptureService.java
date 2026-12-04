@@ -298,12 +298,29 @@ public class ScreenCaptureService extends Service {
             char[][] grid = classifier.classifyBoard(bmp, board);
             if (grid == null) return;
 
-            grid = repairWithMoveLogic(confirmedGrid, grid);
+            // Aggregate each square separately, rather than requiring an
+            // identical classification of all 64 squares in the same frame.
+            confirmationFrames.add(grid);
+            if (confirmationFrames.size() > 5) confirmationFrames.remove(0);
+            char[][] stable = consensusGrid();
+            if (stable == null) {
+                if (!gridsEqual(grid, confirmedGrid)) {
+                    OverlayService.clearArrowsOnly();
+                    panelEval("");
+                    if (confirmationStarted == 0)
+                        confirmationStarted = android.os.SystemClock.elapsedRealtime();
+                }
+                if (confirmationStarted != 0) {
+                    long age = android.os.SystemClock.elapsedRealtime() - confirmationStarted;
+                    panelStatus(age > 5000 ? "Recognition uncertain · pause or recalibrate"
+                            : "Checking individual squares");
+                }
+                return;
+            }
+            grid = repairWithMoveLogic(confirmedGrid, stable);
 
             if (gridsEqual(grid, confirmedGrid)) {
-                resetConfirmation();
-                // Keep the confirmed reference free from overlay-only changes.
-
+                confirmationStarted = 0;
                 if (observedStm == userSide && !lastEngineFen.equals(fenOf(confirmedGrid))) {
                     queryEngineAndRender(board, bmp);
                 } else if (observedStm == userSide) {
@@ -318,24 +335,17 @@ public class ScreenCaptureService extends Service {
 
             OverlayService.clearArrowsOnly();
             panelEval("");
-            // A bounded rolling window tolerates an occasional bad scan
-            // without treating an unconfirmed position as the real board.
-            if (confirmationStarted == 0) {
-                confirmationStarted = android.os.SystemClock.elapsedRealtime();
-            }
-            confirmationFrames.add(grid);
-            if (confirmationFrames.size() > 5) confirmationFrames.remove(0);
-            int votes = 0;
-            for (char[][] frame : confirmationFrames) {
-                if (gridsEqual(frame, grid)) votes++;
-            }
-            candidateGrid = grid;
-            candidateRepeats = votes;
-            long age = android.os.SystemClock.elapsedRealtime() - confirmationStarted;
-            if (votes < 3) {
-                panelStatus(age > 5000 ? "Recognition unstable · pause or recalibrate"
-                        : "Confirming position (" + votes + "/3)");
-                return;
+            // Require the latest frame to agree on the changed squares;
+            // otherwise a rolling vote could confirm a position already gone.
+            char[][] latest = confirmationFrames.get(confirmationFrames.size() - 1);
+            for (int r = 0; r < 8; r++) {
+                for (int f = 0; f < 8; f++) {
+                    if (stable[r][f] != confirmedGrid[r][f]
+                            && latest[r][f] != stable[r][f]) {
+                        panelStatus("Waiting for stable changed squares");
+                        return;
+                    }
+                }
             }
 
             MoveAnalyzer.Result m = MoveAnalyzer.analyze(confirmedGrid, grid);
@@ -378,6 +388,29 @@ public class ScreenCaptureService extends Service {
             if (img != null) try { img.close(); } catch (Exception ignored) {}
             busy = false;
         }
+    }
+
+    private char[][] consensusGrid() {
+        if (confirmationFrames.size() < 3) return null;
+        final String pieces = ".PNBRQKpnbrqk";
+        char[][] result = new char[8][8];
+        int quorum = Math.max(3, confirmationFrames.size() / 2 + 1);
+        for (int r = 0; r < 8; r++) {
+            for (int f = 0; f < 8; f++) {
+                int[] counts = new int[pieces.length()];
+                for (char[][] frame : confirmationFrames) {
+                    int i = pieces.indexOf(frame[r][f] == 0 ? '.' : frame[r][f]);
+                    if (i >= 0) counts[i]++;
+                }
+                int best = 0;
+                for (int i = 1; i < counts.length; i++) {
+                    if (counts[i] > counts[best]) best = i;
+                }
+                if (counts[best] < quorum) return null;
+                result[r][f] = pieces.charAt(best);
+            }
+        }
+        return result;
     }
 
     private void queryEngineAndRender(BoardDetector.Board board, Bitmap currentBitmap) {
