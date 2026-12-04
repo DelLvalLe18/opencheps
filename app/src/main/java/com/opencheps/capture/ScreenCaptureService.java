@@ -56,7 +56,7 @@ public class ScreenCaptureService extends Service {
 
     private static final int[]   ARROW_COLORS = { 0xFF00C853, 0xFFFFB300, 0xFF29B6F6 };
     private static final float[] ARROW_WIDTHS = { 18f, 13f, 10f };
-    private static final long    SAMPLE_PERIOD_MS = 500;
+    private static final long    SAMPLE_PERIOD_MS = 250;
     private static final int     LOST_BOARD_THRESHOLD = 8;
 
     private MediaProjection projection;
@@ -85,6 +85,7 @@ public class ScreenCaptureService extends Service {
     private String lastDisplayedArrowFen = "";
     private int lostBoardCount = 0;
     private BoardDetector.Board lastKnownBoard;
+    private volatile BoardDetector.Board calibratedBoard;
     private List<ArrowOverlayView.Arrow> currentArrows = new ArrayList<>();
 
     @Nullable @Override public IBinder onBind(Intent i) { return null; }
@@ -190,6 +191,7 @@ public class ScreenCaptureService extends Service {
     }
 
     private void resetGameState() {
+        calibratedBoard = null;
         confirmedGrid = null;
         candidateGrid = null;
         candidateRepeats = 0;
@@ -244,6 +246,12 @@ public class ScreenCaptureService extends Service {
                 return;
             }
             lostBoardCount = 0;
+            BoardDetector.Board locked = calibratedBoard;
+            if (locked != null && Math.abs(board.left - locked.left) < locked.square * 0.35f
+                    && Math.abs(board.top - locked.top) < locked.square * 0.35f
+                    && Math.abs(board.side - locked.side) < locked.square * 0.35f) {
+                board = locked;
+            }
             lastKnownBoard = board;
             Rect screenBounds = boardBoundsOnScreen(board);
             OverlayService.setBoardBounds(screenBounds);
@@ -268,6 +276,7 @@ public class ScreenCaptureService extends Service {
                     return;
                 }
                 OverlayService.setBoardFrameColor(0x6600C853);
+                calibratedBoard = board;
                 confirmedGrid = startingGridFor(userSide);
                 observedStm = Side.WHITE;
                 candidateGrid = null;
@@ -289,7 +298,7 @@ public class ScreenCaptureService extends Service {
             if (gridsEqual(grid, confirmedGrid)) {
                 candidateGrid = null;
                 candidateRepeats = 0;
-                classifier.commitConfirmed(confirmedGrid, bmp, board);
+                // Keep the confirmed reference free from overlay-only changes.
 
                 if (observedStm == userSide && !lastEngineFen.equals(fenOf(confirmedGrid))) {
                     queryEngineAndRender(board, bmp);
@@ -303,6 +312,8 @@ public class ScreenCaptureService extends Service {
                 return;
             }
 
+            OverlayService.clearArrowsOnly();
+            panelEval("");
             if (!gridsEqual(grid, candidateGrid)) {
                 candidateGrid = grid;
                 candidateRepeats = 1;
